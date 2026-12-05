@@ -11,10 +11,12 @@ This repository must never contain real credentials. Do not commit:
 
 The adapter prefers the active provider's `experimental_bearer_token` from
 `config.toml`, falling back to `auth.json`'s `OPENAI_API_KEY` only when the
-provider token is absent or blank. It passes the selected key directly to
-OpenAI client constructors. Keys are excluded from dataclass representations,
-command arguments, environment variables, and normal diagnostics. It never
-retries with a different key after authentication fails.
+provider token is absent or blank. Optional static `http_headers` from the
+active provider table are validated against control characters and forwarded to
+OpenAI client constructors. Keys and header values are excluded from dataclass
+representations, command arguments, environment variables, and normal
+diagnostics (which report only `http_headers_count`). It never retries with a
+different key after authentication fails.
 
 ## Provider trust
 
