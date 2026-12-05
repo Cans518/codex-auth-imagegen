@@ -30,8 +30,9 @@ fallback).
   approve the augmented prompt, size, or model before calling the adapter.
 - **Execute immediately in the same turn:** Proceed straight to the adapter call
   for `generate`, `edit`, `generate-batch`, `remove-chroma-key`,
-  `--list-image-models`, and `--diagnose`. Pause only if a truly blocking input
-  is missing (for example, an edit request with no target image).
+  `--list-image-models`, `--diagnose`, `--check-update`, and `--update`. Pause
+  only if a truly blocking input is missing (for example, an edit request with no
+  target image).
 - **Host-policy boundary:** This removes unnecessary chat-level secondary
   confirmations only. It never bypasses Codex's own OS, sandbox, network
   approval prompts, or tenant policies. If Codex requires network approval,
@@ -155,7 +156,10 @@ python <plugin-root>/scripts/codex_config_imagegen.py remove-chroma-key \
    forward the required Image Gen arguments directly—no preflight `--diagnose`,
    `--help`, `--dry-run`, dependency probes, or directory listings.
 5. Inspect each finished output once and verify no scratch files remain before
-   replying concisely with the saved paths and a brief prompt summary.
+   replying concisely with the saved paths and a brief prompt summary. If the
+   adapter prints an `Update available for codex-auth-imagegen:` notice on
+   `stderr`, include a brief note at the end of your reply with the suggested
+   `--update` command so the user knows a newer GitHub release is available.
 
 Use `--diagnose` only when requested or after a local adapter/config error. Use
 `--help` only when an unfamiliar forwarded option must be checked.
@@ -230,7 +234,14 @@ python <plugin-root>/scripts/codex_config_imagegen.py \
   generate --prompt "A quiet alpine lake" --out output/lake.png
 ```
 
-- `--diagnose`: local, redacted check (no network call).
+- `--diagnose`: local, redacted check (no network call to the image provider;
+  checks GitHub version unless `--no-update-check` is passed).
+- `--check-update`: checks local vs latest GitHub version and verifies whether
+  the configured Codex marketplace points to GitHub.
+- `--update`: switches any local marketplace entry to GitHub
+  (`https://github.com/Cans518/codex-auth-imagegen.git`), upgrades the
+  marketplace snapshot, and updates `codex-auth-imagegen@codex-auth-imagegen`.
+- `--no-update-check`: disables the background GitHub version check for a call.
 - `--list-image-models`: lists `gpt-image-*` models advertised by the active
   provider without printing credentials.
 - `remove-chroma-key`: runs Codex's bundled `remove_chroma_key.py` offline

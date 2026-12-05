@@ -1,10 +1,12 @@
 {
   "name": "codex-auth-imagegen",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Run Codex's bundled Image Gen CLI and chroma-key helper directly with config.toml/auth.json credentials, GPT Image 2.6 & 2.5 support, and no secondary confirmation.",
   "author": {
     "name": "Mzee"
   },
+  "homepage": "https://github.com/Cans518/codex-auth-imagegen",
+  "repository": "https://github.com/Cans518/codex-auth-imagegen",
   "license": "MIT",
   "keywords": [
     "codex",

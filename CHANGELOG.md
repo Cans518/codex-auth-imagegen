@@ -2,7 +2,18 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## 1.2.1 - 2026-12-05
+
+- Point plugin installation and marketplace updates directly to GitHub
+  (`https://github.com/Cans518/codex-auth-imagegen.git`) via `plugin.json` metadata and `README.md`.
+- Add GitHub Actions auto-versioning workflow (`.github/workflows/auto-version.yml` +
+  `scripts/bump_version.py`) so every push to `main` ensures a fresh semantic version, git tag,
+  and GitHub Release for Codex plugin cache invalidation.
+- Add background GitHub update checks on live adapter runs (`--no-update-check` to opt out) plus
+  explicit `--check-update` and `--update` commands (including migrating legacy local marketplace
+  installs to GitHub).
+
+## 1.2.0 - 2026-12-05
 
 - Add full **GPT Image 2.6** support (`gpt-image-2.6-flare` and `gpt-image-2.6-sunburst`) while
   preserving complete compatibility with Image 2.5, Image 2, and Image 1.x models:

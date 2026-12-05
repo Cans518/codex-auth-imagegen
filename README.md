@@ -53,25 +53,36 @@ reason to switch keys after an API failure. Both files may contain plaintext sec
 access and never commit `config.toml`, `auth.json`, API keys, generated credential dumps, or `.env`
 files.
 
-## Install as a local marketplace
+## Install from GitHub
 
-Clone the repository, then run from its root:
+Register the GitHub repository as your Codex plugin marketplace so installation and all future updates point directly to GitHub:
 
 ```powershell
-codex plugin marketplace add .
+codex plugin marketplace add https://github.com/Cans518/codex-auth-imagegen.git
 codex plugin add codex-auth-imagegen@codex-auth-imagegen
 ```
 
 Start a new Codex thread after installation so the skill is discovered.
 
-To update after pulling a new release:
+### Automatic update notifications & upgrading
+
+- Every push to `main` triggers [`.github/workflows/auto-version.yml`](.github/workflows/auto-version.yml) to bump the plugin's patch version (unless already bumped), create a `v<version>` tag, and publish a GitHub Release so Codex's versioned cache invalidates cleanly.
+- Live adapter runs (`generate`, `edit`, `generate-batch`, `--list-image-models`, and `--diagnose`) quietly check GitHub for a newer version (pass `--no-update-check` to skip) and print a one-line notice to `stderr` when an update is available.
+- Check status or upgrade from GitHub at any time (even if you previously installed from a local clone with `codex plugin marketplace add .`):
+
+```powershell
+python plugins/codex-auth-imagegen/scripts/codex_config_imagegen.py --check-update
+python plugins/codex-auth-imagegen/scripts/codex_config_imagegen.py --update
+```
+
+Or upgrade manually with Codex CLI:
 
 ```powershell
 codex plugin marketplace upgrade codex-auth-imagegen
 codex plugin add codex-auth-imagegen@codex-auth-imagegen
 ```
 
-Use `codex plugin marketplace --help` if your Codex build uses different update syntax.
+Start a new Codex thread after upgrading so Codex loads the new plugin version. Use `codex plugin marketplace --help` if your Codex build uses different update syntax.
 
 ## Direct execution without secondary confirmation
 
@@ -300,6 +311,11 @@ Codex 官方 `imagegen` 技能及 **GPT Image 2.6** 能力全面对齐：
   同时内置 `remove-chroma-key` 子命令，直接调用官方 `remove_chroma_key.py` 离线提取透明通道。
 - **扁平输出与防覆盖**：默认输出路径对齐到 `output/` 扁平目录（未传 `--out` 时为
   `output/output.png`），临时文件仅放入系统临时目录并在执行后清理。
+- **GitHub 直连更新与自动版本触发**：安装指引默认指向 GitHub
+  （`codex plugin marketplace add https://github.com/Cans518/codex-auth-imagegen.git`），
+  每次推送到 `main` 由 GitHub Actions 自动递增版本号并打 Tag / 发布 Release；
+  后续使用适配器时会在后台静默检查 GitHub，发现新版本即在 `stderr` 提示更新命令，也可直接运行
+  `--check-update` / `--update`（自动把旧本地源迁移为 GitHub 并完成升级）。
 
 ## License
 

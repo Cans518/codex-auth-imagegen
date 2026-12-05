@@ -37,6 +37,8 @@ def main() -> int:
         fail("Plugin version is not valid semantic versioning")
     if manifest.get("skills") != "./skills/":
         fail("Plugin manifest must expose ./skills/")
+    if manifest.get("repository") != "https://github.com/Cans518/codex-auth-imagegen":
+        fail("Plugin manifest repository must point to GitHub")
 
     marketplace = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
     entries = [item for item in marketplace.get("plugins", []) if item.get("name") == manifest["name"]]

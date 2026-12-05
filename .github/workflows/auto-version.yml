@@ -1,0 +1,57 @@
+name: Auto Version and Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-version-main
+  cancel-in-progress: false
+
+jobs:
+  auto-version:
+    if: "!startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Bump plugin version if unchanged in push
+        id: bump
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: python scripts/bump_version.py
+      - name: Validate repository and run unit tests
+        run: |
+          python scripts/validate_repository.py
+          python -m unittest discover -s tests -v
+      - name: Commit version bump, tag, and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+          VERSION_CHANGED: ${{ steps.bump.outputs.changed }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$VERSION_CHANGED" = "true" ]; then
+            git add plugins/codex-auth-imagegen/.codex-plugin/plugin.json
+            git commit -m "chore(release): v${NEW_VERSION} [skip ci]"
+            git push origin HEAD:main
+          fi
+          TAG="v${NEW_VERSION}"
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --title "${TAG}" --generate-notes
+          fi

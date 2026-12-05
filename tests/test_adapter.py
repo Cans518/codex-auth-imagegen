@@ -44,6 +44,7 @@ def load_adapter():
 
 
 adapter = load_adapter()
+ORIGINAL_FETCH_REMOTE_VERSION = adapter._fetch_remote_version
 
 
 class AdapterTests(unittest.TestCase):
@@ -52,6 +53,17 @@ class AdapterTests(unittest.TestCase):
         self.paths = adapter.CodexPaths.from_home(self.codex_home)
         self.write_config("https://provider.example/v1")
         self.write_auth("fallback-secret-value")
+        update_patcher = patch.object(adapter, "_fetch_remote_version", return_value=None)
+        update_patcher.start()
+        self.addCleanup(update_patcher.stop)
+        self.addCleanup(self._cleanup_fixture_cache)
+
+    def _cleanup_fixture_cache(self) -> None:
+        cache_file = adapter._update_cache_path(self.paths)
+        if cache_file.exists():
+            cache_file.unlink()
+        if cache_file.parent.is_dir() and not any(cache_file.parent.iterdir()):
+            cache_file.parent.rmdir()
 
     def write_config(
         self,
@@ -866,6 +878,170 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("os", imported_modules)
         self.assertNotIn("os.environ", source)
         self.assertNotIn("os.getenv", source)
+
+    def test_semver_comparison_and_ls_remote_tag_parsing(self) -> None:
+        self.assertTrue(adapter._is_newer_version("1.2.0", "1.2.1"))
+        self.assertTrue(adapter._is_newer_version("1.2.0", "1.10.0"))
+        self.assertTrue(adapter._is_newer_version("1.3.0-beta.1", "1.3.0"))
+        self.assertFalse(adapter._is_newer_version("1.3.0", "1.3.0"))
+        self.assertFalse(adapter._is_newer_version("1.3.1", "1.3.0"))
+
+        ls_remote_output = (
+            "aaa111\trefs/tags/v1.2.0\n"
+            "bbb222\trefs/tags/v1.10.0\n"
+            "ccc333\trefs/tags/v1.3.0\n"
+            "ddd444\trefs/tags/vnot-semver\n"
+        )
+        self.assertEqual(adapter._parse_ls_remote_tags(ls_remote_output), "1.10.0")
+
+    def test_fetch_remote_version_prefers_git_tags_and_falls_back_to_raw_manifest(self) -> None:
+        git_proc = SimpleNamespace(
+            returncode=0,
+            stdout="aaa111\trefs/tags/v1.3.0\nbbb222\trefs/tags/v1.3.2\n",
+        )
+        with (
+            patch.object(adapter, "_fetch_remote_version", ORIGINAL_FETCH_REMOTE_VERSION),
+            patch.object(adapter.shutil, "which", return_value="git"),
+            patch.object(adapter.subprocess, "run", return_value=git_proc),
+        ):
+            self.assertEqual(adapter._fetch_remote_version(), "1.3.2")
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def read(self, _limit=None):
+                return json.dumps({"name": "codex-auth-imagegen", "version": "1.4.0"}).encode("utf-8")
+
+        with (
+            patch.object(adapter, "_fetch_remote_version", ORIGINAL_FETCH_REMOTE_VERSION),
+            patch.object(adapter.shutil, "which", return_value=None),
+            patch.object(adapter.urllib.request, "urlopen", return_value=FakeResponse()),
+        ):
+            self.assertEqual(adapter._fetch_remote_version(), "1.4.0")
+
+    def test_check_update_reports_local_marketplace_and_remote_version(self) -> None:
+        self.paths.config.write_text(
+            'model_provider = "custom"\n\n'
+            '[model_providers.custom]\n'
+            'base_url = "https://provider.example/v1"\n'
+            'experimental_bearer_token = "test-secret-value"\n\n'
+            '[marketplaces.codex-auth-imagegen]\n'
+            'source_type = "local"\n'
+            'source = "."\n',
+            encoding="utf-8",
+        )
+        stdout = io.StringIO()
+        with (
+            patch.object(adapter, "_fetch_remote_version", return_value="9.9.9"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            result = adapter.run(["--codex-home", str(self.codex_home), "--check-update"])
+        output = stdout.getvalue()
+        self.assertEqual(result, 0)
+        self.assertIn("remote_version=9.9.9", output)
+        self.assertIn("marketplace_source_type=local", output)
+        self.assertIn("marketplace_points_to_github=false", output)
+        self.assertIn("update_available=true", output)
+
+    def test_update_migrates_local_marketplace_to_github_and_upgrades_existing_github(self) -> None:
+        self.paths.config.write_text(
+            '[marketplaces.codex-auth-imagegen]\n'
+            'source_type = "local"\n'
+            'source = "."\n',
+            encoding="utf-8",
+        )
+        commands: list[list[str]] = []
+
+        def fake_codex(args: list[str]):
+            commands.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        stdout = io.StringIO()
+        with (
+            patch.object(adapter, "_fetch_remote_version", return_value="1.3.1"),
+            patch.object(adapter, "_run_codex_cli", side_effect=fake_codex),
+            contextlib.redirect_stdout(stdout),
+        ):
+            result = adapter.run(["--codex-home", str(self.codex_home), "--update"])
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            commands,
+            [
+                ["plugin", "marketplace", "remove", "codex-auth-imagegen"],
+                ["plugin", "marketplace", "add", adapter.GITHUB_REPO_URL],
+                ["plugin", "add", "codex-auth-imagegen@codex-auth-imagegen"],
+            ],
+        )
+
+        commands.clear()
+        self.paths.config.write_text(
+            '[marketplaces.codex-auth-imagegen]\n'
+            'source_type = "git"\n'
+            f'source = "{adapter.GITHUB_REPO_URL}"\n',
+            encoding="utf-8",
+        )
+        with (
+            patch.object(adapter, "_fetch_remote_version", return_value="1.3.2"),
+            patch.object(adapter, "_run_codex_cli", side_effect=fake_codex),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = adapter.run(["--codex-home", str(self.codex_home), "--update"])
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            commands,
+            [
+                ["plugin", "marketplace", "upgrade", "codex-auth-imagegen"],
+                ["plugin", "add", "codex-auth-imagegen@codex-auth-imagegen"],
+            ],
+        )
+
+    def test_live_run_prints_update_notice_unless_disabled(self) -> None:
+        fake_imagegen = SimpleNamespace(_validate_size=Mock(), main=Mock(return_value=0))
+        stderr = io.StringIO()
+        with (
+            patch.object(adapter, "_load_bundled_imagegen", return_value=fake_imagegen),
+            patch.object(adapter, "_fetch_remote_version", return_value="9.9.9"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = adapter.run(["--codex-home", str(self.codex_home), "generate", "--prompt", "test"])
+        self.assertEqual(result, 0)
+        self.assertIn("Update available for codex-auth-imagegen:", stderr.getvalue())
+        self.assertIn("9.9.9", stderr.getvalue())
+
+        stderr_disabled = io.StringIO()
+        with (
+            patch.object(adapter, "_load_bundled_imagegen", return_value=fake_imagegen),
+            patch.object(adapter, "_fetch_remote_version", return_value="9.9.9") as mock_fetch,
+            contextlib.redirect_stderr(stderr_disabled),
+        ):
+            result = adapter.run(
+                [
+                    "--codex-home",
+                    str(self.codex_home),
+                    "--no-update-check",
+                    "generate",
+                    "--prompt",
+                    "test",
+                ]
+            )
+        self.assertEqual(result, 0)
+        mock_fetch.assert_not_called()
+        self.assertEqual(stderr_disabled.getvalue(), "")
+
+    def test_bump_version_helper_skips_existing_tags(self) -> None:
+        bump_path = REPOSITORY_ROOT / "scripts" / "bump_version.py"
+        spec = importlib.util.spec_from_file_location("codex_auth_bump_version", bump_path)
+        assert spec is not None and spec.loader is not None
+        bump_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bump_mod)
+        self.assertEqual(
+            bump_mod._next_patch_version("1.3.0", {"v1.3.1", "v1.3.2"}),
+            "1.3.3",
+        )
 
 
 if __name__ == "__main__":

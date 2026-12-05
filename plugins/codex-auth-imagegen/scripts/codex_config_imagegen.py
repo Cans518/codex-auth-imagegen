@@ -14,8 +14,14 @@ import importlib.util
 import inspect
 import json
 import re
+import shutil
+import subprocess
 import sys
+import threading
+import time
 import tomllib
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -23,9 +29,19 @@ from urllib.parse import urlparse
 
 
 PLUGIN_NAME = "codex-auth-imagegen"
+GITHUB_REPO = "Cans518/codex-auth-imagegen"
+GITHUB_PAGE_URL = f"https://github.com/{GITHUB_REPO}"
+GITHUB_REPO_URL = f"{GITHUB_PAGE_URL}.git"
+GITHUB_RAW_MANIFEST_URL = (
+    f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/"
+    f"plugins/{PLUGIN_NAME}/.codex-plugin/plugin.json"
+)
 DEFAULT_OPENAI_PROVIDER = "openai"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OUTPUT_PATH = "output/output.png"
+UPDATE_CHECK_BG_TIMEOUT_SECONDS = 2.5
+UPDATE_CHECK_JOIN_SECONDS = 0.4
+UPDATE_CHECK_EXPLICIT_TIMEOUT_SECONDS = 8.0
 
 IMAGE_25_MODELS = frozenset({
     "gpt-image-2.5-flare",
@@ -346,9 +362,336 @@ def _patch_credential_delivery(
     imagegen._create_async_client = create_async_client
 
 
-def _diagnose(paths: CodexPaths, credentials: CodexCredentials) -> int:
-    parsed = urlparse(credentials.base_url)
+_SEMVER_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+
+def _semver_sort_key(
+    version: str,
+) -> tuple[tuple[int, int, int], int, tuple[tuple[int, int | str], ...]] | None:
+    match = _SEMVER_RE.fullmatch(version.strip())
+    if not match:
+        return None
+    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    prerelease = match.group(4)
+    if not prerelease:
+        return (core, 1, ())
+    parts = tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in prerelease.split(".")
+    )
+    return (core, 0, parts)
+
+
+def _is_newer_version(local_version: str | None, remote_version: str | None) -> bool:
+    if not local_version or not remote_version:
+        return False
+    local_key = _semver_sort_key(local_version)
+    remote_key = _semver_sort_key(remote_version)
+    if local_key is None or remote_key is None:
+        return False
+    return remote_key > local_key
+
+
+def _local_plugin_manifest_path() -> Path:
+    return Path(__file__).resolve().parents[1] / ".codex-plugin" / "plugin.json"
+
+
+def _read_local_plugin_info() -> tuple[str | None, str]:
+    manifest_path = _local_plugin_manifest_path()
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, GITHUB_REPO_URL
+    if not isinstance(data, dict):
+        return None, GITHUB_REPO_URL
+    raw_version = data.get("version")
+    version = raw_version.strip() if isinstance(raw_version, str) and raw_version.strip() else None
+    raw_repo = data.get("repository")
+    repo_url = GITHUB_REPO_URL
+    if isinstance(raw_repo, str) and raw_repo.strip():
+        candidate = raw_repo.strip().rstrip("/")
+        if candidate.startswith("https://github.com/"):
+            repo_url = candidate if candidate.endswith(".git") else f"{candidate}.git"
+    return version, repo_url
+
+
+def _read_marketplace_source(paths: CodexPaths) -> tuple[str | None, str | None]:
+    if not paths.config.is_file():
+        return None, None
+    try:
+        with paths.config.open("rb") as handle:
+            config = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None, None
+    marketplaces = config.get("marketplaces")
+    if not isinstance(marketplaces, dict):
+        return None, None
+    entry = marketplaces.get(PLUGIN_NAME)
+    if not isinstance(entry, dict):
+        return None, None
+    source_type = entry.get("source_type")
+    source = entry.get("source")
+    return (
+        source_type.strip() if isinstance(source_type, str) and source_type.strip() else None,
+        source.strip() if isinstance(source, str) and source.strip() else None,
+    )
+
+
+def _is_github_marketplace(source_type: str | None, source: str | None) -> bool:
+    if source_type != "git" or not source:
+        return False
+    normalized = source.strip().rstrip("/")
+    if normalized.endswith(".git"):
+        normalized = normalized[:-4]
+    return normalized.lower() in {
+        f"https://github.com/{GITHUB_REPO}".lower(),
+        f"git@github.com:{GITHUB_REPO}".lower(),
+        GITHUB_REPO.lower(),
+    }
+
+
+def _parse_ls_remote_tags(output: str) -> str | None:
+    best_version: str | None = None
+    best_key = None
+    for line in output.splitlines():
+        if "\t" not in line:
+            continue
+        _, ref = line.split("\t", 1)
+        ref = ref.strip()
+        if not ref.startswith("refs/tags/"):
+            continue
+        tag = ref[len("refs/tags/"):]
+        if tag.endswith("^{}"):
+            continue
+        key = _semver_sort_key(tag)
+        if key is None:
+            continue
+        normalized = tag[1:] if tag.startswith("v") else tag
+        if best_key is None or key > best_key:
+            best_key = key
+            best_version = normalized
+    return best_version
+
+
+def _fetch_remote_version(
+    *,
+    repo_url: str = GITHUB_REPO_URL,
+    raw_url: str = GITHUB_RAW_MANIFEST_URL,
+    timeout: float = UPDATE_CHECK_BG_TIMEOUT_SECONDS,
+) -> str | None:
+    git_bin = shutil.which("git")
+    if git_bin:
+        try:
+            proc = subprocess.run(
+                [git_bin, "ls-remote", "--tags", "--refs", repo_url, "v*"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0:
+                tagged = _parse_ls_remote_tags(proc.stdout)
+                if tagged is not None:
+                    return tagged
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() != "https":
+        return None
+    req = urllib.request.Request(
+        raw_url,
+        headers={
+            "User-Agent": f"{PLUGIN_NAME}/update-check",
+            "Cache-Control": "no-cache",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read(65536).decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    version = payload.get("version")
+    if isinstance(version, str) and _semver_sort_key(version) is not None:
+        return version.strip().lstrip("v")
+    return None
+
+
+def _update_cache_path(paths: CodexPaths) -> Path:
+    return paths.home / "cache" / f"{PLUGIN_NAME}-update.json"
+
+
+def _read_cached_remote_version(paths: CodexPaths) -> str | None:
+    cache_path = _update_cache_path(paths)
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version = data.get("remote_version")
+    if isinstance(version, str) and _semver_sort_key(version) is not None:
+        return version.strip()
+    return None
+
+
+def _write_cached_remote_version(paths: CodexPaths, remote_version: str) -> None:
+    cache_path = _update_cache_path(paths)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "checked_at": int(time.time()),
+                    "remote_version": remote_version,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _format_update_notice(local_version: str, remote_version: str) -> str:
+    return (
+        f"Update available for {PLUGIN_NAME}: {local_version} -> {remote_version} "
+        f"({GITHUB_PAGE_URL}). Run: python {Path(__file__).resolve()} --update"
+    )
+
+
+def _start_background_update_check(paths: CodexPaths):
+    local_version, repo_url = _read_local_plugin_info()
+    if not local_version:
+        return lambda: None
+
+    result: dict[str, str | None] = {
+        "remote_version": _read_cached_remote_version(paths),
+    }
+
+    def worker() -> None:
+        fetched = _fetch_remote_version(
+            repo_url=repo_url,
+            timeout=UPDATE_CHECK_BG_TIMEOUT_SECONDS,
+        )
+        if fetched:
+            result["remote_version"] = fetched
+            _write_cached_remote_version(paths, fetched)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    def finish() -> None:
+        thread.join(timeout=UPDATE_CHECK_JOIN_SECONDS)
+        remote_version = result.get("remote_version")
+        if _is_newer_version(local_version, remote_version):
+            print(
+                _format_update_notice(local_version, remote_version),
+                file=sys.stderr,
+            )
+
+    return finish
+
+
+def _run_codex_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        raise AdapterError(
+            "Codex CLI (`codex`) was not found on PATH. Update manually with: "
+            f"codex plugin marketplace add {GITHUB_REPO_URL} && "
+            f"codex plugin add {PLUGIN_NAME}@{PLUGIN_NAME}"
+        )
+    try:
+        proc = subprocess.run(
+            [codex_bin, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AdapterError(f"Failed to run `codex {' '.join(args)}`: {exc}") from None
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        suffix = f": {detail[-1]}" if detail else ""
+        raise AdapterError(f"`codex {' '.join(args)}` failed (exit={proc.returncode}){suffix}")
+    return proc
+
+
+def _check_update(paths: CodexPaths) -> int:
+    local_version, repo_url = _read_local_plugin_info()
+    source_type, source = _read_marketplace_source(paths)
+    points_to_github = _is_github_marketplace(source_type, source)
+    remote_version = _fetch_remote_version(
+        repo_url=repo_url,
+        timeout=UPDATE_CHECK_EXPLICIT_TIMEOUT_SECONDS,
+    )
+    if remote_version:
+        _write_cached_remote_version(paths, remote_version)
+    update_available = _is_newer_version(local_version, remote_version)
+
     print(f"plugin={PLUGIN_NAME}")
+    print(f"local_version={local_version or 'unknown'}")
+    print(f"remote_version={remote_version or 'unreachable'}")
+    print(f"github_repository={GITHUB_PAGE_URL}")
+    print(f"marketplace_source_type={source_type or 'unconfigured'}")
+    print(f"marketplace_points_to_github={str(points_to_github).lower()}")
+    print(f"update_available={str(update_available).lower()}")
+
+    if update_available or not points_to_github:
+        print(f"Run `python {Path(__file__).resolve()} --update` to sync and upgrade from GitHub.")
+    else:
+        print("Plugin is up to date.")
+    return 0
+
+
+def _update_plugin(paths: CodexPaths) -> int:
+    local_version, repo_url = _read_local_plugin_info()
+    remote_version = _fetch_remote_version(
+        repo_url=repo_url,
+        timeout=UPDATE_CHECK_EXPLICIT_TIMEOUT_SECONDS,
+    )
+    source_type, source = _read_marketplace_source(paths)
+
+    if not _is_github_marketplace(source_type, source):
+        if source_type is not None:
+            _run_codex_cli(["plugin", "marketplace", "remove", PLUGIN_NAME])
+        _run_codex_cli(["plugin", "marketplace", "add", GITHUB_REPO_URL])
+        print(f"Configured marketplace `{PLUGIN_NAME}` -> {GITHUB_REPO_URL}")
+    else:
+        _run_codex_cli(["plugin", "marketplace", "upgrade", PLUGIN_NAME])
+
+    _run_codex_cli(["plugin", "add", f"{PLUGIN_NAME}@{PLUGIN_NAME}"])
+    if remote_version:
+        _write_cached_remote_version(paths, remote_version)
+
+    target_label = remote_version or "latest"
+    print(
+        f"Updated {PLUGIN_NAME} from GitHub ({local_version or 'unknown'} -> {target_label}). "
+        "Start a new Codex thread so the updated skill is loaded."
+    )
+    return 0
+
+
+def _diagnose(
+    paths: CodexPaths,
+    credentials: CodexCredentials,
+    *,
+    check_update: bool = False,
+) -> int:
+    parsed = urlparse(credentials.base_url)
+    local_version, repo_url = _read_local_plugin_info()
+    source_type, source = _read_marketplace_source(paths)
+    points_to_github = _is_github_marketplace(source_type, source)
+    print(f"plugin={PLUGIN_NAME}")
+    print(f"plugin_version={local_version or 'unknown'}")
+    print(f"github_repository={GITHUB_PAGE_URL}")
+    print(f"marketplace_source_type={source_type or 'unconfigured'}")
+    print(f"marketplace_points_to_github={str(points_to_github).lower()}")
     print(f"codex_home={paths.home}")
     print(f"provider={credentials.provider}")
     print(f"base_url={credentials.base_url}")
@@ -362,6 +705,20 @@ def _diagnose(paths: CodexPaths, credentials: CodexCredentials) -> int:
     print(f"default_batch_model={DEFAULT_IMAGE_MODELS['generate-batch']}")
     print(f"bundled_imagegen_present={str(paths.imagegen.is_file()).lower()}")
     print(f"bundled_chroma_key_present={str(paths.remove_chroma_key.is_file()).lower()}")
+    if check_update:
+        remote_version = _fetch_remote_version(
+            repo_url=repo_url,
+            timeout=UPDATE_CHECK_BG_TIMEOUT_SECONDS,
+        )
+        if remote_version:
+            _write_cached_remote_version(paths, remote_version)
+        else:
+            remote_version = _read_cached_remote_version(paths)
+        update_available = _is_newer_version(local_version, remote_version)
+        print(f"remote_version={remote_version or 'unknown'}")
+        print(f"update_available={str(update_available).lower()}")
+        if update_available and local_version and remote_version:
+            print(_format_update_notice(local_version, remote_version), file=sys.stderr)
     return 0
 
 
@@ -753,17 +1110,30 @@ def _format_concise_error(action: str, exc: Exception) -> str:
 
 
 def _parse_adapter_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--codex-home", type=Path)
     parser.add_argument("--diagnose", action="store_true")
     parser.add_argument("--list-image-models", action="store_true")
+    parser.add_argument("--check-update", action="store_true")
+    parser.add_argument("--update", action="store_true")
+    parser.add_argument("--no-update-check", action="store_true")
     parser.add_argument("--verbose-status", action="store_true")
     parser.add_argument("--verbose-errors", action="store_true")
     options, forwarded = parser.parse_known_args(argv)
-    if (options.diagnose or options.list_image_models) and forwarded:
-        raise AdapterError("Diagnostic/model listing cannot be combined with Image Gen arguments")
-    if options.diagnose and options.list_image_models:
-        raise AdapterError("Choose either --diagnose or --list-image-models")
+    modes = [
+        options.diagnose,
+        options.list_image_models,
+        options.check_update,
+        options.update,
+    ]
+    if sum(1 for enabled in modes if enabled) > 1:
+        raise AdapterError(
+            "Choose only one of --diagnose, --list-image-models, --check-update, or --update"
+        )
+    if any(modes) and forwarded:
+        raise AdapterError(
+            "Diagnostic, model listing, and update options cannot be combined with Image Gen arguments"
+        )
     return options, forwarded
 
 
@@ -787,12 +1157,16 @@ def _run_chroma_key(paths: CodexPaths, args: list[str], *, verbose_errors: bool)
 
 def _print_adapter_help() -> int:
     print(
-        f"usage: {PLUGIN_NAME} [--codex-home PATH] [--verbose-status] [--verbose-errors] "
-        "[--diagnose | --list-image-models | generate | edit | generate-batch | remove-chroma-key] ...\n\n"
+        f"usage: {PLUGIN_NAME} [--codex-home PATH] [--no-update-check] [--verbose-status] [--verbose-errors] "
+        "[--diagnose | --list-image-models | --check-update | --update | "
+        "generate | edit | generate-batch | remove-chroma-key] ...\n\n"
         "Adapter options (must precede subcommand):\n"
         "  --codex-home PATH     Override ~/.codex directory\n"
-        "  --diagnose            Print redacted provider and bundled-script metadata (offline)\n"
+        "  --diagnose            Print redacted provider and bundled-script metadata\n"
         "  --list-image-models   List gpt-image-* models advertised by the active provider\n"
+        "  --check-update        Check GitHub for a newer plugin version\n"
+        "  --update              Configure GitHub marketplace source and upgrade the installed plugin\n"
+        "  --no-update-check     Skip the background GitHub update check for this run\n"
         "  --verbose-status      Print redacted credential summary to stderr\n"
         "  --verbose-errors      Preserve full Python tracebacks on unexpected errors\n\n"
         "Subcommands:\n"
@@ -813,24 +1187,50 @@ def run(argv: list[str] | None = None) -> int:
     options, forwarded = _parse_adapter_args(list(sys.argv[1:] if argv is None else argv))
     paths = CodexPaths.from_home(options.codex_home)
 
-    if not options.diagnose and not options.list_image_models and forwarded in (["--help"], ["-h"]):
+    if (
+        not options.diagnose
+        and not options.list_image_models
+        and not options.check_update
+        and not options.update
+        and forwarded in (["--help"], ["-h"])
+    ):
         return _print_adapter_help()
+
+    if options.check_update:
+        return _check_update(paths)
+    if options.update:
+        return _update_plugin(paths)
 
     if forwarded and forwarded[0] == "remove-chroma-key":
         return _run_chroma_key(paths, forwarded[1:], verbose_errors=options.verbose_errors)
 
     credentials = load_codex_credentials(paths)
     if options.diagnose:
-        return _diagnose(paths, credentials)
+        return _diagnose(
+            paths,
+            credentials,
+            check_update=not options.no_update_check,
+        )
+
+    is_dry_run = "--dry-run" in forwarded
+    finish_update_check = (
+        (lambda: None)
+        if (options.no_update_check or is_dry_run)
+        else _start_background_update_check(paths)
+    )
+
     if options.list_image_models:
         try:
-            return _list_image_models(credentials)
+            result = _list_image_models(credentials)
         except AdapterError:
             raise
         except Exception as exc:
             if options.verbose_errors:
                 raise
             raise AdapterError(_format_concise_error("Image model listing", exc)) from None
+        if result == 0:
+            finish_update_check()
+        return result
 
     try:
         cli_extras, stripped_forwarded = _extract_image_26_cli_args(forwarded)
@@ -864,7 +1264,10 @@ def run(argv: list[str] | None = None) -> int:
         if options.verbose_errors:
             raise
         raise AdapterError(_format_concise_error("Image Gen execution", exc)) from None
-    return int(result or 0)
+    exit_code = int(result or 0)
+    if exit_code == 0:
+        finish_update_check()
+    return exit_code
 
 
 def main() -> int:
